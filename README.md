@@ -43,17 +43,24 @@ PermissionDenied: Access is denied. (os error 5)
 - **连另一个 AI 编码工具的 harness 都跟着抓狂**（它没有任何沙箱限制）。它拉起来的构建、测试、git 子进程一样处处碰壁，一会儿报错，一会儿重试，一会儿又换个路径绕；
 - 我干脆**手动双击**运行编出来的程序，结果 Windows 弹出一个安全警告框，问我“是否要运行此文件”。我自己刚编译出来的程序，在我自己的项目目录里，还要问我？绝了。
 
-查了一圈：不是 Defender，受控文件夹访问是关着的，事件日志里也干干净净，换个目录编译就一切正常。最后对项目根目录跑了一下 `icacls`，ACL 末尾多了这么一行：
+查了一圈：不是 Defender，受控文件夹访问是关着的，事件日志里也干干净净，换个目录编译就一切正常。问题只能出在这个目录本身。最后对项目根目录跑了一下 `icacls`，ACL 末尾多了这么一行 `Mandatory Label\Low Mandatory Level`：
 
 ```
 PS> icacls D:\code\myrepo
-D:\code\myrepo  ...
+D:\code\myrepo  Everyone:(CI)(DENY)(S,DC)
+                S-1-4-<x>-<y>:(OI)(CI)(W,D,DC)
+                <我>:(F)
+                ...（原有的继承条目）
                 Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)
 ```
 
 另外还多了几条眼生的条目：一条解析不出名字的 `S-1-4-*` SID，一条 `Everyone` 的 DENY，还有一条不知道谁加的、我自己的完全控制。
 
-真相是：**DSH 的 `workspace-write` 沙箱**。为了让沙箱里降了权的进程还能写工作区，它给工作目录的根打上了可继承的 Low 标签。会话结束了，标签却留了下来。这不是忘了收尾，而是**刻意的设计**：DSH 把这些改动当作跨会话复用的缓存，从不撤销。后面第五节有完整的对照实验和源码分析。
+但最容易发现的，是最后那一行：**`Low Mandatory Level`**。一个可继承的 Low 完整性标签，挂在整个项目的根目录上。
+
+是谁打上去的？答案是 **DSH 的 `workspace-write` 沙箱**。为了让沙箱里降了权的进程还能写工作区，它给工作目录的根打上了这个标签。会话结束了，标签却留了下来。这不是忘了收尾，而是**刻意的设计**：DSH 把这些改动当作跨会话复用的缓存，从不撤销。
+
+其余多出来的三条也是 DSH 的沙箱加上的。在第五节，我们用一个干净的目录做了对照实验，结合源码介绍它们的写入时机。不过本文重心放在 Low Mandatory 标签的清理，因为它难以察觉，副作用很大，而且难以清理。
 
 > **注意区分两种“写不进去”。** 在 DSH 会话**内部**，沙箱子进程写不了 `%TEMP%`、家目录，是沙箱本来就该有的限制：它的进程被降到了 Low，只允许写工作区和它自己的私有临时目录。哪怕工作区上一个标签都没有，这些写入也会失败。
 >
@@ -226,6 +233,17 @@ DSH 的沙箱实现以 npm 包 `@deepseek-ai/dsh-sandbox-windows-acl` 的形式�
 > The directory must be owned by the caller AND grant WRITE_OWNER (the label lives in the SACL; owner-implicit rights cover only READ_CONTROL and WRITE_DAC) — a Full-control workspace satisfies both.
 
 也就是说：**要打标签就必须有 WRITE_OWNER，而所有者默认没有这个权限**。所以沙箱先失败，诊断脚本再去补一条完全控制，打标签才能成功。这正是实验里第 1、2 步的顺序。
+
+到这里，第一节里那四条来历不明的条目，全都对上了号：
+
+| 条目 | 由谁添加 | 作用 |
+|---|---|---|
+| `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)` | 沙箱配置工作区时 | 可继承的 Low 完整性标签，**本文的主角** |
+| `S-1-4-<x>-<y>:(OI)(CI)(W,D,DC)` | 沙箱配置工作区时 | 工作区专属的能力 SID，允许沙箱进程写入和删除；由路径哈希得出，所以 `icacls` 解析不出名字 |
+| `Everyone:(CI)(DENY)(S,DC)` | 沙箱配置工作区时 | 禁止通过父目录删除子项，防止一个工作区的沙箱删到另一个工作区的东西 |
+| `<我>:(F)`（不继承） | DSH 的诊断脚本，**仅当你批准过它** | 沙箱打标签需要 WRITE_OWNER，而所有者默认没有，诊断脚本就补了这条完全控制 |
+
+前三条是沙箱在同一次调用里写进去的；第四条只在沙箱第一次配置失败、你又批准了诊断脚本时才会出现。本文只处理标签，其余三条怎么办，见[第九节](#九顺手的提醒)。
 
 ### 最讽刺的部分：DSH 自己会删标签
 
