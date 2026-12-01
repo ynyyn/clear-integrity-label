@@ -46,6 +46,7 @@ PermissionDenied: Access is denied. (os error 5)
 查了一圈：不是 Defender，受控文件夹访问是关着的，事件日志里也干干净净，换个目录编译就一切正常。最后对项目根目录跑了一下 `icacls`，ACL 末尾多了这么一行：
 
 ```
+PS> icacls D:\code\myrepo
 D:\code\myrepo  ...
                 Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)
 ```
